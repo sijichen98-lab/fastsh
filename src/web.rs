@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -101,75 +101,15 @@ impl<'a> CacheExtras<'a> {
     }
 }
 
+#[path = "web_ssrf_verified.rs"]
+mod web_ssrf_verified;
+
+use web_ssrf_verified::IpCidr;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum SsrfPolicy {
     Strict,
     LoopbackOnly,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum IpCidr {
-    V4 { net: u32, mask: u32 },
-    V6 { net: u128, mask: u128 },
-}
-
-impl IpCidr {
-    fn parse(raw: &str) -> Option<Self> {
-        let s = raw.trim();
-        if s.is_empty() {
-            return None;
-        }
-        let (addr_s, prefix_opt) = match s.split_once('/') {
-            Some((a, p)) => (a.trim(), Some(p.trim())),
-            None => (s, None),
-        };
-        let ip: IpAddr = addr_s.trim_start_matches('[').trim_end_matches(']').parse().ok()?;
-        match ip {
-            IpAddr::V4(v4) => {
-                let prefix: u32 = match prefix_opt {
-                    Some(p) => p.parse().ok()?,
-                    None => 32,
-                };
-                if prefix > 32 {
-                    return None;
-                }
-                let mask = if prefix == 0 { 0 } else { !0u32 << (32 - prefix) };
-                Some(Self::V4 {
-                    net: u32::from(v4) & mask,
-                    mask,
-                })
-            }
-            IpAddr::V6(v6) => {
-                let prefix: u32 = match prefix_opt {
-                    Some(p) => p.parse().ok()?,
-                    None => 128,
-                };
-                if prefix > 128 {
-                    return None;
-                }
-                let mask = if prefix == 0 { 0 } else { !0u128 << (128 - prefix) };
-                Some(Self::V6 {
-                    net: u128::from(v6) & mask,
-                    mask,
-                })
-            }
-        }
-    }
-
-    fn is_one_address(&self) -> bool {
-        match *self {
-            Self::V4 { mask, .. } => mask == !0,
-            Self::V6 { mask, .. } => mask == !0,
-        }
-    }
-
-    fn contains(&self, ip: IpAddr) -> bool {
-        match (*self, ip) {
-            (Self::V4 { net, mask }, IpAddr::V4(v4)) => (u32::from(v4) & mask) == net,
-            (Self::V6 { net, mask }, IpAddr::V6(v6)) => (u128::from(v6) & mask) == net,
-            _ => false,
-        }
-    }
 }
 
 fn parse_cidr_list(raw: &str) -> Vec<IpCidr> {
@@ -1516,83 +1456,16 @@ pub struct FetchResult {
 }
 
 fn is_ip_allowed_with_allowlist(ip: IpAddr, policy: SsrfPolicy, allow_cidrs: &[IpCidr]) -> bool {
-    // These hand out a cloud machine's credentials, so a wide range is not enough to allow them.
-    const CREDENTIALS: [IpAddr; 3] = [
-        IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
-        IpAddr::V4(Ipv4Addr::new(169, 254, 170, 2)),
-        IpAddr::V6(Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)),
-    ];
-    is_ip_allowed(ip, policy)
-        || allow_cidrs
-            .iter()
-            .any(|c| c.contains(ip) && (c.is_one_address() || !CREDENTIALS.contains(&ip)))
+    web_ssrf_verified::is_ip_allowed_with_allowlist(
+        ip,
+        policy == SsrfPolicy::LoopbackOnly,
+        allow_cidrs,
+    )
 }
 
+#[cfg(test)]
 fn is_ip_allowed(ip: IpAddr, policy: SsrfPolicy) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let oct = v4.octets();
-            if v4.is_loopback() {
-                return policy == SsrfPolicy::LoopbackOnly;
-            }
-            let blocked_common = oct[0] == 0 // 0.0.0.0/8 ("this network")
-                || oct[0] == 10 // RFC1918 10.0.0.0/8
-                || (oct[0] == 100 && (oct[1] & 0xc0) == 64) // CGNAT 100.64.0.0/10
-                || (oct[0] == 169 && oct[1] == 254) // Link-local / IMDS 169.254.0.0/16
-                || (oct[0] == 172 && (oct[1] & 0xf0) == 16) // RFC1918 172.16.0.0/12
-                || (oct[0] == 192 && oct[1] == 0 && oct[2] == 0) // IETF Protocol Assignments 192.0.0.0/24
-                || (oct[0] == 192 && oct[1] == 0 && oct[2] == 2) // TEST-NET-1
-                || (oct[0] == 192 && oct[1] == 168) // RFC1918 192.168.0.0/16
-                || (oct[0] == 192 && oct[1] == 88 && oct[2] == 99) // Old 6to4 relays 192.88.99.0/24
-                || (oct[0] == 198 && (oct[1] & 0xfe) == 18) // Benchmarking 198.18.0.0/15
-                || (oct[0] == 198 && oct[1] == 51 && oct[2] == 100) // TEST-NET-2
-                || (oct[0] == 203 && oct[1] == 0 && oct[2] == 113) // TEST-NET-3
-                || oct[0] >= 224 // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved + 255.255.255.255
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || v4.is_documentation();
-            !blocked_common
-        }
-        IpAddr::V6(v6) => {
-            if v6.is_loopback() {
-                return policy == SsrfPolicy::LoopbackOnly;
-            }
-            let seg = v6.segments();
-            let is_v4_mapped = v6.to_ipv4_mapped().is_some()
-                || (seg[0] == 0
-                    && seg[1] == 0
-                    && seg[2] == 0
-                    && seg[3] == 0
-                    && seg[4] == 0
-                    && seg[5] == 0xffff);
-            let is_v4_compat = seg[0] == 0
-                && seg[1] == 0
-                && seg[2] == 0
-                && seg[3] == 0
-                && seg[4] == 0
-                && seg[5] == 0;
-            let blocked_common = v6.is_unspecified()
-                || v6.is_multicast()
-                || is_v4_mapped // ::ffff:0:0/96
-                || is_v4_compat // ::/96
-                || (seg[..4] == [0; 4] && seg[4] == 0xffff && seg[5] == 0) // IPv4-translated ::ffff:0:0:0/96
-                || (seg[0] == 0x0064 && seg[1] == 0xff9b) // NAT64 64:ff9b::/96 & 64:ff9b:1::/48
-                || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0) // 100::/64 discard
-                || (seg[0] == 0x2001 && seg[1] == 0) // Teredo 2001::/32
-                || (seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0) // Benchmarking 2001:2::/48
-                || (seg[0] == 0x2001 && (0x10..0x30).contains(&seg[1])) // ORCHID 2001:10::/28 & 2001:20::/28
-                || (seg[0] == 0x2001 && seg[1] == 0x0db8) // Documentation 2001:db8::/32
-                || (seg[0] == 0x3fff && seg[1] < 0x1000) // Documentation 3fff::/20
-                || seg[0] == 0x2002 // 6to4 2002::/16
-                || (seg[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
-                || (seg[0] & 0xffc0) == 0xfe80 // Link-local fe80::/10
-                || (seg[0] & 0xffc0) == 0xfec0; // Site-local fec0::/10
-            !blocked_common
-        }
-    }
+    web_ssrf_verified::is_ip_allowed(ip, policy == SsrfPolicy::LoopbackOnly)
 }
 
 fn is_disallowed_hostname(host: &str, policy: SsrfPolicy) -> bool {
@@ -6615,6 +6488,12 @@ MIT
         };
         assert!(allowed("0.0.0.0/0", "10.1.2.3") && allowed("169.254.0.0/16", "169.254.1.1"));
         assert!(!allowed("0.0.0.0/0", "169.254.169.254") && !allowed("::/0", "fd00:ec2::254"));
+        assert!(!allowed("::/0", "::ffff:169.254.169.254"));
+        assert!(!allowed("::/0", "::ffff:169.254.170.2"));
+        assert!(!allowed("::/0", "::169.254.169.254"));
+        assert!(!allowed("::/0", "::ffff:0:169.254.169.254"));
+        assert!(!allowed("::/0", "64:ff9b::169.254.169.254"));
         assert!(allowed("169.254.169.254", "169.254.169.254"));
+        assert!(allowed("::ffff:169.254.169.254", "::ffff:169.254.169.254"));
     }
 }
