@@ -6,6 +6,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[path = "output_verified.rs"]
+mod output_verified;
+
 use crate::digest::{self, JumpHint};
 use crate::shell::{BatchJob, BatchOutput, RunOutput, SourceRef};
 use crate::web;
@@ -18,7 +21,9 @@ const MAX_CMD_HEADER_CHARS: usize = 72;
 const COMPACT_CMD_HEADER_CHARS: usize = 28;
 const OVERFLOW_RETENTION_SECS: u64 = 6 * 3600;
 const OVERFLOW_MAX_FILES: usize = 256;
+#[cfg(test)]
 const MAX_ANSI_STRING_SEQ_BYTES: usize = 4096;
+#[cfg(test)]
 const MAX_CSI_SEQ_BYTES: usize = 256;
 
 static OVERFLOW_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -54,15 +59,7 @@ pub fn host_default_run_mtu(client: &str) -> usize {
 /// Exact JSON string escape byte length (without surrounding quotes), matching
 /// `serde_json::to_string(s).unwrap().len() - 2`.
 pub(crate) fn json_escaped_len(s: &str) -> usize {
-    let mut total = 0usize;
-    for b in s.bytes() {
-        total += match b {
-            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0C => 2,
-            0x00..=0x1F => 6,
-            _ => 1,
-        };
-    }
-    total
+    output_verified::json_escaped_len_bytes(s.as_bytes())
 }
 
 /// Returns the Antigravity JSON-escaped wire byte ceiling (`Some(9200)`) when `raw_cap` is
@@ -77,17 +74,7 @@ pub(crate) fn antigravity_wire_cap(raw_cap: usize) -> Option<usize> {
 }
 
 fn max_prefix_within_wire_budget(s: &str, limit_wire: usize) -> usize {
-    let mut used = 0usize;
-    for (idx, ch) in s.char_indices() {
-        let mut buf = [0u8; 4];
-        let enc = ch.encode_utf8(&mut buf);
-        let w = json_escaped_len(enc);
-        if used + w > limit_wire {
-            return idx;
-        }
-        used += w;
-    }
-    s.len()
+    output_verified::max_prefix_within_wire_budget_str(s, limit_wire)
 }
 
 fn trim_utf8_fence_safe_to_wire_budget(text: &str, max_wire_bytes: usize) -> String {
@@ -431,7 +418,7 @@ pub fn strip_ansi(input: &str) -> String {
 /// `Cow` variant of [`strip_ansi`]: borrows `input` unchanged when it contains no ESC byte, so
 /// the common plain-text path avoids a full copy.
 pub fn strip_ansi_cow(input: &str) -> Cow<'_, str> {
-    if !input.as_bytes().contains(&0x1b) {
+    if memchr::memchr(0x1b, input.as_bytes()).is_none() {
         return Cow::Borrowed(input);
     }
     Cow::Owned(strip_ansi_with_offset(input, 0).0)
@@ -441,100 +428,11 @@ pub fn strip_ansi_cow(input: &str) -> Cow<'_, str> {
 /// to the corresponding byte offset in the returned cleaned string.
 pub(crate) fn strip_ansi_with_offset(input: &str, split_byte: usize) -> (String, usize) {
     let clamped_split = split_byte.min(input.len());
-    if !input.as_bytes().contains(&0x1b) {
+    let bytes = input.as_bytes();
+    if memchr::memchr(0x1b, bytes).is_none() {
         return (input.to_string(), clamped_split);
     }
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut mapped_split: Option<usize> = None;
-    let mut i = 0;
-    while i < bytes.len() {
-        if mapped_split.is_none() && i >= clamped_split {
-            mapped_split = Some(out.len());
-        }
-        if bytes[i] == 0x1b {
-            if i + 1 >= bytes.len() {
-                break;
-            }
-            match bytes[i + 1] {
-                b'[' => {
-                    // CSI: ESC [ (params 0x30..=0x3f)* (inter 0x20..=0x2f)* (final 0x40..=0x7e)
-                    let scan_end = i.saturating_add(2 + MAX_CSI_SEQ_BYTES).min(bytes.len());
-                    let mut j = i + 2;
-                    while j < scan_end && (0x20..=0x3f).contains(&bytes[j]) {
-                        j += 1;
-                    }
-                    if j < scan_end && (0x40..=0x7e).contains(&bytes[j]) {
-                        i = j + 1;
-                    } else if j >= bytes.len() {
-                        i = bytes.len();
-                    } else {
-                        i += 2;
-                    }
-                }
-                b']' | b'P' | b'_' | b'^' | b'X' => {
-                    // String-terminated control sequences: OSC (]), DCS (P), APC (_), PM (^), SOS (X).
-                    // Bounded scan stops on BEL (0x07), ST (ESC \), or `\n` (preserving `\n`).
-                    let scan_end = i
-                        .saturating_add(2 + MAX_ANSI_STRING_SEQ_BYTES)
-                        .min(bytes.len());
-                    let mut j = i + 2;
-                    let mut closed = false;
-                    while j < scan_end {
-                        if bytes[j] == 0x07 {
-                            j += 1;
-                            closed = true;
-                            break;
-                        }
-                        if bytes[j] == 0x1b && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
-                            j += 2;
-                            closed = true;
-                            break;
-                        }
-                        if bytes[j] == b'\n' {
-                            closed = true;
-                            break;
-                        }
-                        j += 1;
-                    }
-                    if closed {
-                        i = j;
-                    } else if j >= bytes.len() {
-                        i = bytes.len();
-                    } else {
-                        i += 2;
-                    }
-                }
-                _ => {
-                    let b1 = bytes[i + 1];
-                    if (0x20..=0x2f).contains(&b1) {
-                        // ECMA-48 intermediate bytes (e.g. `ESC ( B` ISO-2022 charset switch) + final byte
-                        let scan_end = i.saturating_add(2 + MAX_CSI_SEQ_BYTES).min(bytes.len());
-                        let mut j = i + 2;
-                        while j < scan_end && (0x20..=0x2f).contains(&bytes[j]) {
-                            j += 1;
-                        }
-                        if j < scan_end && (0x30..=0x7e).contains(&bytes[j]) {
-                            i = j + 1;
-                        } else if j >= bytes.len() {
-                            i = bytes.len();
-                        } else {
-                            i += 2;
-                        }
-                    } else if (0x30..=0x7e).contains(&b1) {
-                        i += 2;
-                    } else {
-                        // Do not eat lead byte of a following UTF-8 char or control sequence.
-                        i += 1;
-                    }
-                }
-            }
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    let cleaned_split = mapped_split.unwrap_or(out.len());
+    let (out, cleaned_split) = output_verified::strip_ansi_with_offset_bytes(bytes, clamped_split);
     let text =
         String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
     let mut safe_split = cleaned_split.min(text.len());
